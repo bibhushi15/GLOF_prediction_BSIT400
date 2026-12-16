@@ -2,16 +2,60 @@ import sys
 from pathlib import Path
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
-from src.config import BASIN_SUBBASINS, GFED_LABELS, MODEL_PATH, THRESHOLD
+from src.config import BASIN_SUBBASINS, MODEL_PATH, THRESHOLD
 from src.data import load_afghan_lakes
 from src.predict import get_feature_importances, load_model, predict
+
+st.set_page_config(
+    page_title="Afghanistan GLOF hazard screening",
+    page_icon=":material/landslide:",
+    layout="wide",
+)
+
+PRESETS = {
+    "Custom": {
+        "latitude": 36.00,
+        "longitude": 70.84,
+        "basin": "Panj Amo",
+        "sub_basin": "Kokcha",
+        "area": 0.020,
+        "altitude": 4500,
+        "gfed": "1",
+        "gdist": 500,
+    },
+    "Low risk": {
+        "latitude": 36.87,
+        "longitude": 71.37,
+        "basin": "Panj Amo",
+        "sub_basin": "Kokcha",
+        "area": 0.046,
+        "altitude": 4607,
+        "gfed": "0",
+        "gdist": 421,
+    },
+    "High risk": {
+        "latitude": 35.76,
+        "longitude": 70.97,
+        "basin": "Panj Amo",
+        "sub_basin": "Kokcha",
+        "area": 0.004,
+        "altitude": 4868,
+        "gfed": "2",
+        "gdist": 28,
+    },
+}
+
+GFED_OPTIONS = {
+    "0": "0: None",
+    "1": "1: Indirect",
+    "2": "2: Direct",
+}
 
 
 @st.cache_resource
@@ -19,135 +63,227 @@ def get_model():
     return load_model(MODEL_PATH)
 
 
-@st.cache_data
+@st.cache_data(ttl="1h")
 def get_lakes_data():
     return load_afghan_lakes()
 
 
-def build_spatial_map(lakes_df, lon, lat):
-    bedrock = lakes_df[lakes_df["target"] == 0]
-    hazard = lakes_df[lakes_df["target"] == 1]
+def apply_preset():
+    selected = st.session_state.preset
+    for key, value in PRESETS[selected].items():
+        st.session_state[key] = value
 
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=bedrock["longitude"],
-        y=bedrock["latitude"],
-        mode="markers",
-        name="Bedrock (Low Hazard)",
-        marker=dict(size=5, color="#0284c7", opacity=0.55),
-    ))
-    fig.add_trace(go.Scatter(
-        x=hazard["longitude"],
-        y=hazard["latitude"],
-        mode="markers",
-        name="Moraine / Ice (High Hazard)",
-        marker=dict(size=6, color="#ea580c", opacity=0.7),
-    ))
-    fig.add_trace(go.Scatter(
-        x=[lon],
-        y=[lat],
-        mode="markers",
-        name="Selected Lake",
-        marker=dict(size=14, color="#dc2626", symbol="star", line=dict(width=1.5, color="white")),
-    ))
-    fig.update_layout(
-        title="Afghanistan Glacial Lakes Spatial Distribution (2010)",
-        xaxis_title="Longitude",
-        yaxis_title="Latitude",
-        height=440,
-        margin=dict(l=20, r=20, t=50, b=20),
+
+for key, value in PRESETS["Custom"].items():
+    st.session_state.setdefault(key, value)
+
+
+st.title("Afghanistan glacial lake hazard screening", icon=":material/landslide:", anchor=False)
+st.caption("Random Forest classifier screening moraine/ice-dammed vs. bedrock glacial lakes using the 2010 Afghanistan inventory.")
+
+if not MODEL_PATH.exists():
+    st.error(
+        f"Run `python -m src.train` to generate `{MODEL_PATH}`.",
+        title="Model file not found",
+        icon=":material/error:",
     )
-    return fig
+    st.stop()
 
+model = get_model()
+lakes_df = get_lakes_data()
 
-def main():
-    st.set_page_config(page_title="GLOF Hazard Screening", layout="wide")
-    st.title("Afghanistan Glacial Lake Outburst Flood (GLOF) Hazard Screening")
-
-    if not MODEL_PATH.exists():
-        st.error(f"Model file not found at `{MODEL_PATH}`. Run `python -m src.train` first.")
-        return
-
-    model = get_model()
-    lakes_df = get_lakes_data()
-
-    st.sidebar.header("Lake Parameters")
-    preset = st.sidebar.selectbox(
-        "Scenario Preset",
-        ["Custom", "Low Hazard (Bedrock)", "High Hazard (Moraine/Ice)"],
+with st.sidebar:
+    st.header("Lake parameters", icon=":material/tune:")
+    st.segmented_control(
+        "Scenario preset",
+        list(PRESETS.keys()),
+        default="Custom",
+        required=True,
+        key="preset",
+        on_change=apply_preset,
     )
-
-    presets = {
-        "Custom": (36.00, 70.84, "Panj Amo", "Kokcha", 0.020, 4500, "1", 500),
-        "Low Hazard (Bedrock)": (36.87, 71.37, "Panj Amo", "Kokcha", 0.046, 4607, "0", 421),
-        "High Hazard (Moraine/Ice)": (35.76, 70.97, "Panj Amo", "Kokcha", 0.004, 4868, "2", 28),
-    }[preset]
 
     basins = list(BASIN_SUBBASINS.keys())
-    basin = st.sidebar.selectbox("Basin", basins, index=basins.index(presets[2]))
-    sub_basins = BASIN_SUBBASINS[basin]
-    default_sub = presets[3] if presets[3] in sub_basins else sub_basins[0]
-    sub_basin = st.sidebar.selectbox("Sub-Basin", sub_basins, index=sub_basins.index(default_sub))
-
-    gfed_keys = list(GFED_LABELS.keys())
-    gfed = st.sidebar.selectbox(
-        "Glacier Connectivity (GFed)",
-        gfed_keys,
-        index=gfed_keys.index(presets[6]),
-        format_func=lambda k: GFED_LABELS[k],
+    basin = st.segmented_control(
+        "Basin",
+        basins,
+        required=True,
+        key="basin",
     )
+    if basin is None:
+        basin = basins[0]
 
-    latitude = st.sidebar.slider("Latitude", 34.50, 38.35, float(presets[0]), 0.01)
-    longitude = st.sidebar.slider("Longitude", 67.60, 74.70, float(presets[1]), 0.01)
-    area = st.sidebar.number_input("Lake Area (km²)", 0.001, 15.0, float(presets[4]), 0.005, format="%.3f")
-    altitude = st.sidebar.slider("Altitude (m)", 2950, 5350, int(presets[5]), 10)
-    gdist = st.sidebar.slider("Distance to Glacier (m)", 0, 42000, int(presets[7]), 25)
+    sub_basins = BASIN_SUBBASINS[basin]
+    if st.session_state.sub_basin not in sub_basins:
+        st.session_state.sub_basin = sub_basins[0]
+    sub_basin = st.selectbox("Sub-basin", sub_basins, key="sub_basin")
 
-    input_df = pd.DataFrame([{
-        "latitude": latitude,
-        "longitude": longitude,
-        "area": area,
-        "altitude": altitude,
-        "gdist": gdist,
-        "basin": basin,
-        "sub_basin": sub_basin,
-        "gfed": gfed,
-    }])
+    gfed = st.segmented_control(
+        "Glacier connectivity (GFed)",
+        list(GFED_OPTIONS.keys()),
+        required=True,
+        key="gfed",
+        format_func=lambda k: GFED_OPTIONS[k],
+    )
+    if gfed is None:
+        gfed = "1"
 
-    proba, pred = predict(input_df, model=model)
-    prob_val = float(proba[0])
-    is_high_hazard = int(pred[0]) == 1
+    latitude = st.slider("Latitude", 34.50, 38.35, step=0.01, key="latitude")
+    longitude = st.slider("Longitude", 67.60, 74.70, step=0.01, key="longitude")
+    area = st.number_input("Lake area (km²)", min_value=0.001, max_value=15.0, step=0.005, format="%.3f", key="area")
+    altitude = st.slider("Altitude (m)", 2950, 5350, step=10, key="altitude")
+    gdist = st.slider("Distance to glacier (m)", 0, 42000, step=25, key="gdist")
 
-    left, right = st.columns([1, 1.5])
+input_df = pd.DataFrame([{
+    "latitude": latitude,
+    "longitude": longitude,
+    "area": area,
+    "altitude": altitude,
+    "gdist": gdist,
+    "basin": basin,
+    "sub_basin": sub_basin,
+    "gfed": gfed,
+}])
 
-    with left:
-        st.subheader("Hazard Screening Result")
+proba, pred = predict(input_df, model=model)
+prob_val = float(proba[0])
+is_high_hazard = int(pred[0]) == 1
+
+total_lakes = len(lakes_df)
+high_hazard_count = int((lakes_df["target"] == 1).sum())
+bedrock_count = int((lakes_df["target"] == 0).sum())
+
+with st.grid(4, gap="medium"):
+    st.metric("Inventory lakes", f"{total_lakes:,}", border=True, height="stretch")
+    st.metric("Moraine / ice-dammed", f"{high_hazard_count:,}", border=True, height="stretch")
+    st.metric("Bedrock-dammed", f"{bedrock_count:,}", border=True, height="stretch")
+    st.metric("5-fold CV ROC AUC", "0.918", border=True, height="stretch")
+
+left, right = st.columns([1, 1.5])
+
+with left:
+    with st.container(border=True):
+        st.subheader("Hazard screening result", icon=":material/analytics:")
         if is_high_hazard:
-            st.error(f"HIGH HAZARD (Moraine / Ice-Dammed) — Probability: {prob_val:.1%}")
+            st.error(
+                f"Estimated moraine/ice probability: **{prob_val:.1%}** (threshold {THRESHOLD:.0%})",
+                title="High hazard (moraine or ice-dammed)",
+                icon=":material/warning:",
+            )
         else:
-            st.success(f"LOW HAZARD (Bedrock-Dammed) — Probability: {prob_val:.1%}")
+            st.success(
+                f"Estimated moraine/ice probability: **{prob_val:.1%}** (threshold {THRESHOLD:.0%})",
+                title="Low hazard (bedrock-dammed)",
+                icon=":material/check_circle:",
+            )
 
-        st.progress(min(max(prob_val, 0.0), 1.0))
-        st.caption(f"Classification threshold: {THRESHOLD:.2f} | Model: Tuned Random Forest")
+        st.progress(min(max(prob_val, 0.0), 1.0), text=f"Hazard probability: {prob_val:.1%}")
 
-        st.subheader("Entered Lake Features")
-        st.dataframe(input_df.T.rename(columns={0: "Value"}).astype(str), width="stretch")
+    with st.container(border=True):
+        st.subheader("Entered lake parameters", icon=":material/table_chart:")
+        summary = {
+            "Basin": f"{basin} / {sub_basin}",
+            "Glacier connectivity": GFED_OPTIONS[gfed],
+            "Coordinates": f"{latitude:.2f}° N, {longitude:.2f}° E",
+            "Lake area": f"{area:.3f} km²",
+            "Altitude": f"{altitude:,} m",
+            "Distance to glacier": f"{gdist:,} m",
+        }
+        st.table(summary, border="horizontal", width="stretch", alt="Summary of entered glacial lake parameters")
 
+with right:
+    with st.container(border=True):
+        st.subheader("Spatial distribution (2010 inventory)", icon=":material/location_on:")
+        map_df = lakes_df[["longitude", "latitude", "sub_basin", "altitude", "area", "gdist", "target"]].copy()
+        map_df["group"] = map_df["target"].map({0: "Bedrock (low)", 1: "Moraine / ice (high)"})
+        map_df = map_df.drop(columns=["target"])
+        selected_row = pd.DataFrame([{
+            "longitude": longitude,
+            "latitude": latitude,
+            "sub_basin": sub_basin,
+            "altitude": altitude,
+            "area": area,
+            "gdist": gdist,
+            "group": "Selected lake",
+        }])
+        combined_map_df = pd.concat([map_df, selected_row], ignore_index=True)
+
+        st.echarts_chart(
+            {
+                "legend": {"top": 0},
+                "tooltip": {"trigger": "item"},
+                "dataZoom": [{"type": "inside"}, {"type": "slider"}],
+                "dataset": [
+                    {"source": combined_map_df},
+                    {"transform": {"type": "filter", "config": {"dimension": "group", "=": "Bedrock (low)"}}},
+                    {"transform": {"type": "filter", "config": {"dimension": "group", "=": "Moraine / ice (high)"}}},
+                    {"transform": {"type": "filter", "config": {"dimension": "group", "=": "Selected lake"}}},
+                ],
+                "xAxis": {"type": "value", "name": "Longitude", "scale": True},
+                "yAxis": {"type": "value", "name": "Latitude", "scale": True},
+                "series": [
+                    {
+                        "type": "scatter",
+                        "name": "Bedrock (low)",
+                        "datasetIndex": 1,
+                        "symbolSize": 5,
+                        "itemStyle": {"opacity": 0.55},
+                        "encode": {
+                            "x": "longitude",
+                            "y": "latitude",
+                            "tooltip": ["group", "sub_basin", "altitude", "area", "gdist"],
+                        },
+                    },
+                    {
+                        "type": "scatter",
+                        "name": "Moraine / ice (high)",
+                        "datasetIndex": 2,
+                        "symbolSize": 6,
+                        "itemStyle": {"opacity": 0.75},
+                        "encode": {
+                            "x": "longitude",
+                            "y": "latitude",
+                            "tooltip": ["group", "sub_basin", "altitude", "area", "gdist"],
+                        },
+                    },
+                    {
+                        "type": "scatter",
+                        "name": "Selected lake",
+                        "datasetIndex": 3,
+                        "symbol": "diamond",
+                        "symbolSize": 16,
+                        "encode": {
+                            "x": "longitude",
+                            "y": "latitude",
+                            "tooltip": ["group", "sub_basin", "altitude", "area", "gdist"],
+                        },
+                    },
+                ],
+            },
+            height=380,
+            key="spatial_map",
+            alt="Spatial distribution of 1,843 Afghanistan glacial lakes showing moraine and ice-dammed lakes concentrated in northeastern basins, with the selected lake marked.",
+        )
+
+    with st.container(border=True):
+        st.subheader("Top 10 feature importances", icon=":material/bar_chart:")
         imp_df = get_feature_importances(model, top_n=10)
-        imp_fig = go.Figure(go.Bar(x=imp_df["importance"], y=imp_df["feature"], orientation="h", marker_color="#0284c7"))
-        imp_fig.update_layout(title="Top 10 Feature Importances", height=320, margin=dict(l=10, r=10, t=40, b=10))
-        st.plotly_chart(imp_fig, width="stretch")
-
-    with right:
-        st.subheader("Regional Context")
-        map_fig = build_spatial_map(lakes_df, longitude, latitude)
-        st.plotly_chart(map_fig, width="stretch")
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Dataset Lakes", len(lakes_df))
-        c2.metric("High Hazard (M/I)", int((lakes_df["target"] == 1).sum()))
-        c3.metric("Low Hazard (B)", int((lakes_df["target"] == 0).sum()))
-
-
-if __name__ == "__main__":
-    main()
+        imp_df["importance"] = imp_df["importance"].round(4)
+        st.echarts_chart(
+            {
+                "tooltip": {"trigger": "axis"},
+                "dataset": {"source": imp_df},
+                "grid": {"left": "28%", "right": "6%", "top": 12, "bottom": 28},
+                "xAxis": {"type": "value", "name": "Importance"},
+                "yAxis": {"type": "category"},
+                "series": [
+                    {
+                        "type": "bar",
+                        "encode": {"x": "importance", "y": "feature"},
+                    }
+                ],
+            },
+            height=60 + 24 * len(imp_df),
+            key="feature_importances",
+            alt="Top 10 Random Forest feature importances ranked by contribution to dam-type classification.",
+        )
